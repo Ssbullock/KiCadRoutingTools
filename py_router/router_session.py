@@ -602,6 +602,8 @@ class RouterSession:
                 if not sources or not targets:
                     continue
 
+                # Add pad center + small inner-pad cells to source_target_cells so fine-pitch
+                # pads whose center is slightly off-grid can always step cleanly onto the grid.
                 self.working_obstacles.clear_source_target_cells()
                 exempt_xy: List[Tuple[int, int]] = []
                 for gx, gy, lidx in sources + targets:
@@ -616,6 +618,8 @@ class RouterSession:
                     targets,
                     eff_max_iter,
                     track_margin=track_margin,
+                    max_iterations_ceiling=max(eff_max_iter * 3, 600_000),
+                    grace_tranches=2,
                 )
                 total_iterations += int(iters)
                 if raw_path is None:
@@ -736,6 +740,20 @@ class RouterSession:
             "elapsed_ms": elapsed_ms,
         }
 
+    def _restore_net_copper(self, net_name: str, segs: List[Segment], vias: List[Via]) -> None:
+        """Atomically restore a net's saved copper snapshot and refresh its obstacle cache."""
+        net_id = self.name_to_net_id.get(net_name)
+        if net_id is None:
+            return
+        self.pcb_data.segments = [s for s in self.pcb_data.segments if s.net_id != net_id or s.locked or s.graphic]
+        self.pcb_data.vias = [v for v in self.pcb_data.vias if v.net_id != net_id or v.locked]
+        self.pcb_data.segments.extend(segs)
+        self.pcb_data.vias.extend(vias)
+        if net_id in self.net_obstacles_cache:
+            refresh_net_obstacles(
+                self.working_obstacles, self.net_obstacles_cache, self.pcb_data, self.config, [net_id]
+            )
+
     def route_nets(
         self,
         net_names: Sequence[str],
@@ -745,22 +763,28 @@ class RouterSession:
         soft_penalty_zones: Optional[Sequence[Any]] = None,
         via_cost: Optional[int] = None,
         max_iterations: Optional[int] = None,
+        max_ripup: int = 2,
         cleanup: bool = True,
         neckdown: bool = True,
     ) -> Dict[str, Any]:
-        """Route a batch of nets sequentially on the persistent in-memory obstacle map."""
+        """Route a batch of nets sequentially on the persistent in-memory obstacle map.
+
+        When `max_ripup > 0`, any failed net whose Rust frontier diagnostics identify a
+        blocking net from THIS batch triggers an atomic in-memory rip-and-reroute swap
+        (rip blocker -> route failed net -> re-route blocker; rollback if either fails).
+        """
         t0 = time.perf_counter()
         if net_widths:
             self.set_net_widths(net_widths)
         if soft_penalty_zones is not None:
             self.set_soft_penalty_zones(soft_penalty_zones)
 
-        routed: List[str] = []
-        failed: List[str] = []
-        all_segments: List[Dict[str, Any]] = []
-        all_vias: List[Dict[str, Any]] = []
+        # Route shorter / simpler 2-pin nets and wider trunks cleanly, tracking per-net outputs
+        routed_by_net: Dict[str, Dict[str, Any]] = {}
+        failed_list: List[str] = []
         diagnostics: Dict[str, Any] = {}
 
+        # Sort by pad-count ascending for 2-pin vs multi-pin? Preserve caller order so power-trunks-first works!
         for name in net_names:
             res = self.route_net(
                 name,
@@ -771,17 +795,70 @@ class RouterSession:
                 neckdown=neckdown,
             )
             if res.get("ok"):
-                routed.append(name)
-                all_segments.extend(res.get("segments") or [])
-                all_vias.extend(res.get("vias") or [])
+                routed_by_net[name] = res
             else:
-                failed.append(name)
+                failed_list.append(name)
                 diagnostics[name] = res.get("diagnostics") or {"error": res.get("error", "failed")}
 
+        # Fast in-memory intra-batch rip-up & reroute for failed nets blocked by an earlier net in this batch
+        if failed_list and max_ripup > 0 and routed_by_net:
+            still_failed: List[str] = []
+            for fname in failed_list:
+                diag = diagnostics.get(fname) or {}
+                blockers = [
+                    b["net"]
+                    for b in (diag.get("blocking_nets") or [])
+                    if b.get("net") in routed_by_net and b.get("net") != fname
+                ][:max_ripup]
+                rescued = False
+                for bname in blockers:
+                    bid = self.name_to_net_id.get(bname)
+                    if bid is None:
+                        continue
+                    saved_segs = [s for s in self.pcb_data.segments if s.net_id == bid and not s.locked and not s.graphic]
+                    saved_vias = [v for v in self.pcb_data.vias if v.net_id == bid and not v.locked]
+                    self.rip_net(bname)
+                    r_f = self.route_net(
+                        fname,
+                        via_cost=via_cost,
+                        max_iterations=max_iterations,
+                        rip_existing=False,
+                        cleanup=cleanup,
+                        neckdown=neckdown,
+                    )
+                    if r_f.get("ok"):
+                        r_b = self.route_net(
+                            bname,
+                            via_cost=via_cost,
+                            max_iterations=max_iterations,
+                            rip_existing=False,
+                            cleanup=cleanup,
+                            neckdown=neckdown,
+                        )
+                        if r_b.get("ok"):
+                            routed_by_net[fname] = r_f
+                            routed_by_net[bname] = r_b
+                            diagnostics.pop(fname, None)
+                            rescued = True
+                            break
+                        # Re-routing blocker failed -> roll back failed net and restore blocker
+                        self.rip_net(fname)
+                    self._restore_net_copper(bname, saved_segs, saved_vias)
+                if not rescued:
+                    still_failed.append(fname)
+            failed_list = still_failed
+
+        routed = [n for n in net_names if n in routed_by_net]
+        all_segments: List[Dict[str, Any]] = []
+        all_vias: List[Dict[str, Any]] = []
+        for n in routed:
+            all_segments.extend(routed_by_net[n].get("segments") or [])
+            all_vias.extend(routed_by_net[n].get("vias") or [])
+
         return {
-            "ok": len(failed) == 0,
+            "ok": len(failed_list) == 0,
             "routed": routed,
-            "failed": failed,
+            "failed": failed_list,
             "segments": all_segments,
             "vias": all_vias,
             "diagnostics": diagnostics,
