@@ -813,8 +813,15 @@ impl GridSearch {
                 // straight line loses to the straight line at every step. The
                 // vertical (cross-layer copper) attraction stays subtractive,
                 // capped so it cannot zero the step.
+                // Parallel bus guide corridor discount: bounded to <= 25% of move_cost
+                // so step_cost stays strictly positive (>= max(1, move_cost / 10)) and
+                // A* remains loop-free while hugging parallel bus lanes.
+                let guide_discount = obstacles
+                    .get_guide_corridor_discount(ngx, ngy, current.layer as usize)
+                    .min(move_cost / 4);
+                let total_bonus = attraction_bonus.saturating_add(guide_discount);
                 let base_step = move_cost + turn_cost + proximity_cost + direction_penalty;
-                let step_cost = (base_step - attraction_bonus).max(move_cost / 10)
+                let step_cost = (base_step - total_bonus).max((move_cost / 10).max(1))
                     + router.lane_price(ngx, ngy, current.layer);
                 let new_g = g + step_cost;
 

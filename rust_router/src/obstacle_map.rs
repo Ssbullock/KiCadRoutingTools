@@ -325,6 +325,10 @@ pub struct GridObstacleMap {
     /// within endpoint_exempt_radius of an endpoint or in source_target_cells).
     /// `via_cost == i32::MAX` hard-blocks vias inside the rectangle; positive `via_cost` adds penalty.
     pub soft_penalty_zones: Vec<(i32, i32, i32, i32, u32, i32, i32)>,
+    /// Per-layer bus-bundling guide corridor discounts: layer -> (packed(gx, gy) -> discount).
+    /// Positive values give a bounded cost discount (capped in GridRouter to <=25% of move_cost
+    /// so A* step costs remain strictly positive and loop-free).
+    pub guide_corridors: Vec<FxHashMap<u64, i32>>,
 }
 
 #[pymethods]
@@ -352,6 +356,7 @@ impl GridObstacleMap {
             free_via_positions: FxHashSet::default(),
             smd_pad_via_keepout: BlockedBitmap::new(1),
             soft_penalty_zones: Vec::new(),
+            guide_corridors: (0..num_layers).map(|_| FxHashMap::default()).collect(),
         }
     }
 
@@ -411,6 +416,7 @@ impl GridObstacleMap {
             free_via_positions: self.free_via_positions.clone(),
             smd_pad_via_keepout: self.smd_pad_via_keepout.clone(),
             soft_penalty_zones: self.soft_penalty_zones.clone(),
+            guide_corridors: self.guide_corridors.clone(),
         }
     }
 
@@ -440,6 +446,7 @@ impl GridObstacleMap {
             free_via_positions: self.free_via_positions.clone(),
             smd_pad_via_keepout: self.smd_pad_via_keepout.clone(),
             soft_penalty_zones: self.soft_penalty_zones.clone(),
+            guide_corridors: self.guide_corridors.clone(),
         }
     }
 
@@ -1017,6 +1024,11 @@ impl GridObstacleMap {
             let k2 = ((x1 as u32 as u64) << 32) | (y1 as u32 as u64);
             let kv = ((lmask as u64) << 32) ^ (tc as u32 as u64) ^ ((vc as u32 as u64).rotate_left(13));
             h = h.wrapping_add(item(15, k1 ^ k2.rotate_left(7), kv));
+        }
+        for (layer, m) in self.guide_corridors.iter().enumerate() {
+            for (&k, &v) in m.iter() {
+                h = h.wrapping_add(item(16 + (layer as u64) * 16, k, v as u32 as u64));
+            }
         }
         h
     }
@@ -1714,6 +1726,71 @@ impl GridObstacleMap {
         self.soft_penalty_zones.clear();
     }
 
+    /// Alias for `clear_soft_penalty_zones` for concise per-net EMI zone swapping.
+    pub fn clear_soft_penalties(&mut self) {
+        self.soft_penalty_zones.clear();
+    }
+
+    /// Add a single bus-bundling guide corridor cell on `layer` with positive cost `discount`.
+    /// Discount is clamped to `[0, 350]` here and bounded to `<= move_cost / 4` inside A*
+    /// so step costs stay strictly positive and loop-free.
+    pub fn add_guide_corridor(&mut self, gx: i32, gy: i32, layer: usize, discount: i32) {
+        if layer < self.num_layers && discount > 0 {
+            let clamped = discount.min(350);
+            let key = pack_xy(gx, gy);
+            let entry = self.guide_corridors[layer].entry(key).or_insert(0);
+            if clamped > *entry {
+                *entry = clamped;
+            }
+        }
+    }
+
+    /// Paint a rectangular guide corridor box `[min_gx..=max_gx] x [min_gy..=max_gy]` on `layer`
+    /// with a bounded cost `discount` (encourages parallel bus hugging along a leader net).
+    pub fn add_guide_corridor_box(
+        &mut self,
+        min_gx: i32,
+        min_gy: i32,
+        max_gx: i32,
+        max_gy: i32,
+        layer: usize,
+        discount: i32,
+    ) {
+        if layer >= self.num_layers || discount <= 0 || min_gx > max_gx || min_gy > max_gy {
+            return;
+        }
+        let clamped = discount.min(350);
+        let map = &mut self.guide_corridors[layer];
+        for gx in min_gx..=max_gx {
+            for gy in min_gy..=max_gy {
+                let key = pack_xy(gx, gy);
+                let entry = map.entry(key).or_insert(0);
+                if clamped > *entry {
+                    *entry = clamped;
+                }
+            }
+        }
+    }
+
+    /// Clear all bus-bundling guide corridors across all layers.
+    pub fn clear_guide_corridors(&mut self) {
+        for layer_map in &mut self.guide_corridors {
+            layer_map.clear();
+        }
+    }
+
+    /// Query bus-bundling guide corridor discount at `(gx, gy, layer)`.
+    #[inline]
+    pub fn get_guide_corridor_discount(&self, gx: i32, gy: i32, layer: usize) -> i32 {
+        if layer >= self.num_layers || self.guide_corridors[layer].is_empty() {
+            return 0;
+        }
+        self.guide_corridors[layer]
+            .get(&pack_xy(gx, gy))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Query soft track-step penalty at (gx, gy, layer).
     /// Automatically exempts source_target_cells and cells within endpoint_exempt_radius
     /// of the active net's endpoints so a net never pays a penalty to reach its own pad.
@@ -1882,5 +1959,20 @@ mod rect_tests {
         assert!(!m.is_via_blocked(35, 35));
         m.clear_smd_pad_via_keepouts();
         assert!(!m.is_via_blocked(30, 30));
+
+        // Alias clear_soft_penalties clears soft zones
+        m.clear_soft_penalties();
+        assert_eq!(m.get_soft_penalty_cost(18, 18, 0), 0);
+
+        // Bus guide corridors: bounded positive discount, per-layer, clearable
+        assert_eq!(m.get_guide_corridor_discount(5, 5, 0), 0);
+        m.add_guide_corridor(5, 5, 0, 200);
+        assert_eq!(m.get_guide_corridor_discount(5, 5, 0), 200);
+        assert_eq!(m.get_guide_corridor_discount(5, 5, 1), 0);
+        m.add_guide_corridor_box(4, 4, 6, 6, 0, 9999);
+        assert_eq!(m.get_guide_corridor_discount(5, 5, 0), 350); // clamped
+        assert_eq!(m.get_guide_corridor_discount(4, 6, 0), 350);
+        m.clear_guide_corridors();
+        assert_eq!(m.get_guide_corridor_discount(5, 5, 0), 0);
     }
 }

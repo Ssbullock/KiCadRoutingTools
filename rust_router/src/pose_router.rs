@@ -395,14 +395,15 @@ impl PoseRouter {
                         let move_cost = ((if dx != 0 && dy != 0 { DIAG_COST } else { ORTHO_COST }) as i64 * self.layer_cost_or_default(current.layer as usize) as i64 / 1000) as i32  // layer-cost scaled (issue #193; default 1.0x)
                             + self.direction_penalty(dx, dy, current.layer as usize);
                         let proximity_cost = obstacles.get_stub_proximity_cost(nx, ny)
-                            + obstacles.get_layer_proximity_cost(nx, ny, current.layer as usize);
+                            + obstacles.get_layer_proximity_cost(nx, ny, current.layer as usize)
+                            + obstacles.get_soft_penalty_cost(nx, ny, current.layer as usize);
                         let attraction_bonus = obstacles.get_cross_layer_attraction(
                             nx, ny, current.layer as usize,
                             self.vertical_attraction_radius, self.vertical_attraction_bonus);
                         // Floor: attraction must not make a move free/negative
                         // (soft-knobs review; same invariant as router.rs).
                         let new_g = g + (move_cost + proximity_cost - attraction_bonus)
-                            .max(move_cost / 10);
+                            .max((move_cost / 10).max(1));
 
                         if new_g < nodes.g(neighbor_key) {
                             // Update constraint tracking for straight move;
@@ -463,12 +464,13 @@ impl PoseRouter {
                         let move_cost = ((if dx != 0 && dy != 0 { DIAG_COST } else { ORTHO_COST }) as i64 * self.layer_cost_or_default(current.layer as usize) as i64 / 1000) as i32  // layer-cost scaled (issue #193; default 1.0x)
                             + self.direction_penalty(dx, dy, current.layer as usize);
                         let proximity_cost = obstacles.get_stub_proximity_cost(nx, ny)
-                            + obstacles.get_layer_proximity_cost(nx, ny, current.layer as usize);
+                            + obstacles.get_layer_proximity_cost(nx, ny, current.layer as usize)
+                            + obstacles.get_soft_penalty_cost(nx, ny, current.layer as usize);
                         let attraction_bonus = obstacles.get_cross_layer_attraction(
                             nx, ny, current.layer as usize,
                             self.vertical_attraction_radius, self.vertical_attraction_bonus);
                         let new_g = g + (move_cost + self.turn_cost + proximity_cost
-                            - attraction_bonus).max(move_cost / 10);
+                            - attraction_bonus).max((move_cost / 10).max(1));
 
                         if new_g < nodes.g(neighbor_key) {
                             // After a turn, require min_radius_grid straight steps
@@ -501,8 +503,10 @@ impl PoseRouter {
                 && current_straight_remaining <= 0
                 && current_straight_taken >= self.straight_after_via;
 
-            // Check centerline via position
-            let mut via_positions_clear = !obstacles.is_via_blocked(current.gx, current.gy);
+            // Check centerline via position + soft via penalty zone (hard-block when None)
+            let soft_via_pen = obstacles.get_soft_via_penalty(current.gx, current.gy);
+            let mut via_positions_clear = !obstacles.is_via_blocked(current.gx, current.gy)
+                && soft_via_pen.is_some();
 
             // Track via blocking for all layers
             if !via_positions_clear {
@@ -525,8 +529,10 @@ impl PoseRouter {
                     let p_via_y = current.gy + perp_y * spacing;
                     let n_via_x = current.gx - perp_x * spacing;
                     let n_via_y = current.gy - perp_y * spacing;
-                    let p_blocked = obstacles.is_via_blocked(p_via_x, p_via_y);
-                    let n_blocked = obstacles.is_via_blocked(n_via_x, n_via_y);
+                    let p_blocked = obstacles.is_via_blocked(p_via_x, p_via_y)
+                        || obstacles.get_soft_via_penalty(p_via_x, p_via_y).is_none();
+                    let n_blocked = obstacles.is_via_blocked(n_via_x, n_via_y)
+                        || obstacles.get_soft_via_penalty(n_via_x, n_via_y).is_none();
                     if p_blocked || n_blocked {
                         via_positions_clear = false;
                         // Track the blocked via offset positions on all layers
@@ -593,7 +599,8 @@ impl PoseRouter {
                         // Layer transition: penalize a via INTO a costlier layer, discount into a cheaper one (issue #193)
                         let layer_transition = self.layer_cost_or_default(layer as usize)
                             - self.layer_cost_or_default(current.layer as usize);
-                        let new_g = g + (self.via_cost + layer_transition).max(0) + proximity_penalty;
+                        let extra_soft_via = soft_via_pen.unwrap_or(0);
+                        let new_g = g + (self.via_cost.saturating_add(extra_soft_via) + layer_transition).max(0) + proximity_penalty;
 
                         if new_g < nodes.g(neighbor_key) {
                             // Via doesn't count as a step, but sets the straight
