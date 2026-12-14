@@ -1,7 +1,7 @@
 //! Grid-based obstacle map for PCB routing.
 
 use pyo3::prelude::*;
-use numpy::PyReadonlyArray2;
+use numpy::{IntoPyArray, PyArray1, PyReadonlyArray2};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::types::{pack_xy, unpack_xy};
@@ -504,6 +504,45 @@ impl GridObstacleMap {
             soft_penalty_zones: self.soft_penalty_zones.clone(),
             guide_corridors: self.guide_corridors.clone(),
         }
+    }
+
+    /// Sample a dense PathFinder planning window from this obstacle map in Rust.
+    ///
+    /// Returns `(own, vown)` as 1D `int32` NumPy arrays ready for `plan_search`:
+    /// - `own[li * (w * h) + j * w + i]`: `-1` if blocked on layer `li`, else `0`
+    /// - `vown[j * w + i]`: `-1` if via-blocked (including SMD pad via keepouts), else `0`
+    #[pyo3(signature = (gx0, gy0, w, h, stride=1))]
+    pub fn sample_plan_grid<'py>(
+        &self,
+        py: Python<'py>,
+        gx0: i32,
+        gy0: i32,
+        w: usize,
+        h: usize,
+        stride: i32,
+    ) -> (Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<i32>>) {
+        let s = stride.max(1);
+        let n = w * h;
+        let nl = self.num_layers;
+        let mut own = vec![0i32; nl * n];
+        let mut vown = vec![0i32; n];
+        for j in 0..h {
+            let gy = gy0 + (j as i32) * s;
+            let row = j * w;
+            for i in 0..w {
+                let gx = gx0 + (i as i32) * s;
+                let idx = row + i;
+                if self.is_via_blocked(gx, gy) {
+                    vown[idx] = -1;
+                }
+                for li in 0..nl {
+                    if self.is_blocked(gx, gy, li) {
+                        own[li * n + idx] = -1;
+                    }
+                }
+            }
+        }
+        (own.into_pyarray(py), vown.into_pyarray(py))
     }
 
     /// True when a blocked-cell, blocked-via or via-rung refcount has reached

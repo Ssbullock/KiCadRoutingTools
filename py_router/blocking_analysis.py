@@ -508,21 +508,20 @@ def merge_blocking_max(a: BlockingInfo, b: BlockingInfo) -> BlockingInfo:
 
 
 def _count_sort_key(x):
-    """The historical default ranking ('count'): 100%-unique blockers in a
-    top tier, then a weighted score (unique full, near-endpoint-unique extra,
-    shared half). validator_named entries always sort first (audit #3)."""
+    """Smooth weighted-count blocker ranking (#1913): eliminates the binary
+    100%-unique cliff where a 1-cell solo blocker outranked a 99/100 blocker
+    with far more blocking coverage. validator_named entries still always sort
+    first (audit #3)."""
     near_endpoint = x.near_target_cells + x.near_source_cells
     named = 1 if getattr(x, 'validator_named', False) else 0
-    if x.blocked_count > 0 and x.unique_cells == x.blocked_count:
-        # 100% unique - highest priority, use near_endpoint as tiebreaker
-        return (named, 2, x.unique_cells, near_endpoint)
-    else:
-        # Weighted score: unique counts full, near-endpoint unique counts extra, shared counts half
-        shared = x.blocked_count - x.unique_cells
-        # Near-endpoint unique cells are extra valuable
-        near_endpoint_unique = min(near_endpoint, x.unique_cells)
-        score = x.unique_cells + near_endpoint_unique + 0.5 * shared
-        return (named, 1, score, near_endpoint)
+    if x.blocked_count <= 0:
+        return (named, 1, 0.0, near_endpoint)
+    shared = x.blocked_count - x.unique_cells
+    near_endpoint_unique = min(near_endpoint, x.unique_cells)
+    unique_ratio = x.unique_cells / x.blocked_count
+    # Smooth bonus up to +50% as unique_ratio -> 1.0 (no binary tier jump at 100%)
+    score = (x.unique_cells + near_endpoint_unique + 0.5 * shared) * (1.0 + 0.5 * unique_ratio)
+    return (named, 1, score, near_endpoint)
 
 
 def rank_blockers(results, algo: str = 'count',
