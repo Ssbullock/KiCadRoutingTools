@@ -1,0 +1,19 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "kicad-grid-router"
+dynamic = ["version"]
+description = "Rust-accelerated A* PCB grid router (abi3 wheel for KiCadRoutingTools & KiCad Pilot)"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.24"]
+license = { text = "MIT" }
+
+[tool.maturin]
+module-name = "grid_router"
+manifest-path = "Cargo.toml"
+bindings = "pyo3"
+compatibility = "manylinux2014"
+features = ["pyo3/extension-module", "pyo3/abi3-py39"]
+strip = true

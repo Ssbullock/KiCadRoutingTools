@@ -317,6 +317,14 @@ pub struct GridObstacleMap {
     /// Free via positions: positions where layer changes have zero cost
     /// (e.g., through-hole pads on the same net - reuse existing holes instead of adding vias)
     pub free_via_positions: FxHashSet<u64>,
+    /// SMD-pad interior via keepout bitmap (--no-via-in-smd-pad): prevents dropping
+    /// a via inside ANY SMD pad, including the active net's own SMD pads, across all rungs.
+    smd_pad_via_keepout: BlockedBitmap,
+    /// Soft-cost penalty rectangles: (min_gx, min_gy, max_gx, max_gy, layer_mask, track_cost, via_cost).
+    /// `track_cost` is added to every track step entering a cell on a matching layer (unless
+    /// within endpoint_exempt_radius of an endpoint or in source_target_cells).
+    /// `via_cost == i32::MAX` hard-blocks vias inside the rectangle; positive `via_cost` adds penalty.
+    pub soft_penalty_zones: Vec<(i32, i32, i32, i32, u32, i32, i32)>,
 }
 
 #[pymethods]
@@ -342,6 +350,8 @@ impl GridObstacleMap {
             endpoint_exempt_positions: Vec::new(),
             endpoint_exempt_radius: 0,
             free_via_positions: FxHashSet::default(),
+            smd_pad_via_keepout: BlockedBitmap::new(1),
+            soft_penalty_zones: Vec::new(),
         }
     }
 
@@ -399,6 +409,8 @@ impl GridObstacleMap {
             endpoint_exempt_positions: self.endpoint_exempt_positions.clone(),
             endpoint_exempt_radius: self.endpoint_exempt_radius,
             free_via_positions: self.free_via_positions.clone(),
+            smd_pad_via_keepout: self.smd_pad_via_keepout.clone(),
+            soft_penalty_zones: self.soft_penalty_zones.clone(),
         }
     }
 
@@ -426,6 +438,8 @@ impl GridObstacleMap {
             endpoint_exempt_positions: self.endpoint_exempt_positions.clone(),
             endpoint_exempt_radius: self.endpoint_exempt_radius,
             free_via_positions: self.free_via_positions.clone(),
+            smd_pad_via_keepout: self.smd_pad_via_keepout.clone(),
+            soft_penalty_zones: self.soft_penalty_zones.clone(),
         }
     }
 
@@ -716,6 +730,7 @@ impl GridObstacleMap {
                     let key = pack_xy(gx, gy);
                     if m.contains(gx, gy) { return true; }
                     if self.static_via_bitmap.test(gx, gy, 0) { return true; }
+                    if self.smd_pad_via_keepout.test(gx, gy, 0) { return true; }
                     for (min_gx, min_gy, max_gx, max_gy) in &self.bga_zones {
                         if gx >= *min_gx && gx <= *max_gx && gy >= *min_gy && gy <= *max_gy {
                             return !self.allowed_cells.contains(&key);
@@ -996,6 +1011,13 @@ impl GridObstacleMap {
         for &k in self.allowed_cells.iter() { h = h.wrapping_add(item(11, k, 0)); }
         for &k in self.free_via_positions.iter() { h = h.wrapping_add(item(12, k, 0)); }
         for (&k, &v) in self.cross_layer_tracks.iter() { h = h.wrapping_add(item(13, k, v as u64)); }
+        bm(&self.smd_pad_via_keepout, 14, &mut h);
+        for &(x0, y0, x1, y1, lmask, tc, vc) in self.soft_penalty_zones.iter() {
+            let k1 = ((x0 as u32 as u64) << 32) | (y0 as u32 as u64);
+            let k2 = ((x1 as u32 as u64) << 32) | (y1 as u32 as u64);
+            let kv = ((lmask as u64) << 32) ^ (tc as u32 as u64) ^ ((vc as u32 as u64).rotate_left(13));
+            h = h.wrapping_add(item(15, k1 ^ k2.rotate_left(7), kv));
+        }
         h
     }
 
@@ -1336,6 +1358,9 @@ impl GridObstacleMap {
         if self.static_via_bitmap.test(gx, gy, 0) {
             return true;
         }
+        if self.smd_pad_via_keepout.test(gx, gy, 0) {
+            return true;
+        }
         // Check BGA zones - vias blocked inside unless allowed
         let key = pack_xy(gx, gy);
         for (min_gx, min_gy, max_gx, max_gy) in &self.bga_zones {
@@ -1630,6 +1655,123 @@ impl GridObstacleMap {
             self.free_via_positions.insert(pack_xy(gx, gy));
         }
     }
+
+    /// Add an SMD pad interior rectangle where vias are forbidden (--no-via-in-smd-pad).
+    pub fn add_smd_pad_via_keepout_rect(&mut self, min_gx: i32, min_gy: i32, max_gx: i32, max_gy: i32) {
+        if min_gx > max_gx || min_gy > max_gy {
+            return;
+        }
+        for gx in min_gx..=max_gx {
+            for gy in min_gy..=max_gy {
+                self.smd_pad_via_keepout.set(gx, gy, 0);
+            }
+        }
+    }
+
+    /// Batch add SMD pad via keepout rectangles: Vec of (min_gx, min_gy, max_gx, max_gy).
+    pub fn add_smd_pad_via_keepouts_batch(&mut self, rects: Vec<(i32, i32, i32, i32)>) {
+        for (min_gx, min_gy, max_gx, max_gy) in rects {
+            self.add_smd_pad_via_keepout_rect(min_gx, min_gy, max_gx, max_gy);
+        }
+    }
+
+    /// Clear all SMD pad via keepouts.
+    pub fn clear_smd_pad_via_keepouts(&mut self) {
+        self.smd_pad_via_keepout = BlockedBitmap::new(1);
+    }
+
+    /// Add a soft-cost penalty rectangle for routing/via avoidance (e.g. under noisy LDOs,
+    /// passive bodies, or sensitive analog regions).
+    /// - `layer_mask`: bitmask of layers (u32::MAX = all layers, 1<<L = layer L)
+    /// - `track_cost`: extra cost per step entering a cell on a matching layer
+    /// - `via_cost`: extra cost for placing a via inside the rect (i32::MAX = hard-block vias)
+    #[pyo3(signature = (min_gx, min_gy, max_gx, max_gy, layer_mask=u32::MAX, track_cost=4000, via_cost=0))]
+    pub fn add_soft_penalty_zone(
+        &mut self,
+        min_gx: i32,
+        min_gy: i32,
+        max_gx: i32,
+        max_gy: i32,
+        layer_mask: u32,
+        track_cost: i32,
+        via_cost: i32,
+    ) {
+        if min_gx > max_gx || min_gy > max_gy || (track_cost <= 0 && via_cost <= 0) {
+            return;
+        }
+        self.soft_penalty_zones.push((min_gx, min_gy, max_gx, max_gy, layer_mask, track_cost.max(0), via_cost.max(0)));
+    }
+
+    /// Batch add soft-cost penalty rectangles.
+    pub fn add_soft_penalty_zones_batch(&mut self, zones: Vec<(i32, i32, i32, i32, u32, i32, i32)>) {
+        for (x0, y0, x1, y1, lmask, tc, vc) in zones {
+            self.add_soft_penalty_zone(x0, y0, x1, y1, lmask, tc, vc);
+        }
+    }
+
+    /// Clear all soft-cost penalty zones.
+    pub fn clear_soft_penalty_zones(&mut self) {
+        self.soft_penalty_zones.clear();
+    }
+
+    /// Query soft track-step penalty at (gx, gy, layer).
+    /// Automatically exempts source_target_cells and cells within endpoint_exempt_radius
+    /// of the active net's endpoints so a net never pays a penalty to reach its own pad.
+    #[inline]
+    pub fn get_soft_penalty_cost(&self, gx: i32, gy: i32, layer: usize) -> i32 {
+        if self.soft_penalty_zones.is_empty() || layer >= self.num_layers {
+            return 0;
+        }
+        let lbit = if layer < 32 { 1u32 << layer } else { 0 };
+        let mut max_cost = 0i32;
+        for &(x0, y0, x1, y1, lmask, tc, _) in &self.soft_penalty_zones {
+            if tc > max_cost
+                && (lmask & lbit) != 0
+                && gx >= x0 && gx <= x1 && gy >= y0 && gy <= y1
+            {
+                max_cost = tc;
+            }
+        }
+        if max_cost == 0 {
+            return 0;
+        }
+        if self.source_target_cells[layer].contains(&pack_xy(gx, gy)) {
+            return 0;
+        }
+        if self.endpoint_exempt_radius > 0 {
+            let r2 = (self.endpoint_exempt_radius as i64) * (self.endpoint_exempt_radius as i64);
+            for &(ex, ey) in &self.endpoint_exempt_positions {
+                let dx = (gx - ex) as i64;
+                let dy = (gy - ey) as i64;
+                if dx * dx + dy * dy <= r2 {
+                    return 0;
+                }
+            }
+        }
+        max_cost
+    }
+
+    /// Query soft via penalty at (gx, gy).
+    /// Returns None if any matching zone hard-blocks vias (via_cost == i32::MAX),
+    /// otherwise Some(max_via_cost).
+    #[inline]
+    pub fn get_soft_via_penalty(&self, gx: i32, gy: i32) -> Option<i32> {
+        if self.soft_penalty_zones.is_empty() {
+            return Some(0);
+        }
+        let mut max_vc = 0i32;
+        for &(x0, y0, x1, y1, _, _, vc) in &self.soft_penalty_zones {
+            if vc > 0 && gx >= x0 && gx <= x1 && gy >= y0 && gy <= y1 {
+                if vc == i32::MAX {
+                    return None;
+                }
+                if vc > max_vc {
+                    max_vc = vc;
+                }
+            }
+        }
+        Some(max_vc)
+    }
 }
 
 // #530: plain (non-Python) helpers for the rung maps. Kept OUTSIDE the
@@ -1712,5 +1854,33 @@ mod rect_tests {
         }
         assert!(fast > 1000, "the box test should still answer off the zones ({fast} fast answers)");
         assert!(zone_boxes > 100, "the cases should cover the zones ({zone_boxes})");
+    }
+
+    #[test]
+    fn soft_penalty_zones_and_smd_pad_via_keepout() {
+        let mut m = GridObstacleMap::new(2);
+        // Layer-0 soft penalty zone [10..20] x [10..20] with track_cost=5000, via_cost=i32::MAX (hard-block vias)
+        m.add_soft_penalty_zone(10, 10, 20, 20, 1 << 0, 5000, i32::MAX);
+        assert_eq!(m.get_soft_penalty_cost(15, 15, 0), 5000);
+        assert_eq!(m.get_soft_penalty_cost(15, 15, 1), 0); // layer 1 unaffected
+        assert_eq!(m.get_soft_penalty_cost(5, 5, 0), 0);
+        assert_eq!(m.get_soft_via_penalty(15, 15), None); // hard-blocked via
+        assert_eq!(m.get_soft_via_penalty(5, 5), Some(0));
+
+        // Endpoint exemption clears soft track penalty near active net's own pad
+        m.set_endpoint_exempt(vec![(12, 12)], 2);
+        assert_eq!(m.get_soft_penalty_cost(12, 12, 0), 0);
+        assert_eq!(m.get_soft_penalty_cost(13, 13, 0), 0);
+        assert_eq!(m.get_soft_penalty_cost(18, 18, 0), 5000);
+
+        // SMD pad via keepout blocks vias across all rungs
+        assert!(!m.is_via_blocked(30, 30));
+        m.add_smd_pad_via_keepout_rect(28, 28, 32, 32);
+        assert!(m.is_via_blocked(30, 30));
+        assert!(m.is_via_blocked_rung(30, 30, 0));
+        assert!(m.is_via_blocked_rung(30, 30, 1));
+        assert!(!m.is_via_blocked(35, 35));
+        m.clear_smd_pad_via_keepouts();
+        assert!(!m.is_via_blocked(30, 30));
     }
 }

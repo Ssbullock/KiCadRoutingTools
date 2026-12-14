@@ -277,6 +277,9 @@ pub trait SearchSink {
     /// Expansion into (gx, gy, layer) was vetoed by an obstacle.
     #[inline]
     fn on_blocked(&mut self, _gx: i32, _gy: i32, _layer: u8) {}
+    /// A via placement at (gx, gy) was vetoed by via blocking / keepout.
+    #[inline]
+    fn on_via_blocked(&mut self, _gx: i32, _gy: i32) {}
 }
 
 /// Sink that ignores everything (route_pose, and any caller that wants the
@@ -288,11 +291,30 @@ impl SearchSink for NullSink {}
 /// (route_with_frontier / route_pose_with_frontier rip-up analysis).
 pub struct FrontierSink {
     pub tracker: BlockedCellTracker,
+    pub via_blocked: FxHashSet<u64>,
 }
 
 impl FrontierSink {
     pub fn new() -> Self {
-        Self { tracker: BlockedCellTracker::new() }
+        Self {
+            tracker: BlockedCellTracker::new(),
+            via_blocked: FxHashSet::default(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn get_via_blocked(&self) -> Vec<(i32, i32)> {
+        const MAX_VIA_BLOCKED: usize = 2000;
+        let mut keys: Vec<u64> = self.via_blocked.iter().copied().collect();
+        keys.sort_unstable();
+        if keys.len() > MAX_VIA_BLOCKED {
+            let step = keys.len() as f64 / MAX_VIA_BLOCKED as f64;
+            (0..MAX_VIA_BLOCKED)
+                .map(|i| unpack_xy(keys[(i as f64 * step) as usize]))
+                .collect()
+        } else {
+            keys.into_iter().map(unpack_xy).collect()
+        }
     }
 }
 
@@ -300,6 +322,69 @@ impl SearchSink for FrontierSink {
     #[inline]
     fn on_blocked(&mut self, gx: i32, gy: i32, layer: u8) {
         self.tracker.track(gx, gy, layer);
+    }
+    #[inline]
+    fn on_via_blocked(&mut self, gx: i32, gy: i32) {
+        self.via_blocked.insert(pack_xy(gx, gy));
+    }
+}
+
+/// Combined stats + frontier sink for structured diagnostics (`route_with_diagnostics`).
+pub struct DiagnosticSink {
+    pub stats: RouteStats,
+    pub tracker: BlockedCellTracker,
+    pub via_blocked: FxHashSet<u64>,
+}
+
+impl DiagnosticSink {
+    pub fn new() -> Self {
+        Self {
+            stats: RouteStats::default(),
+            tracker: BlockedCellTracker::new(),
+            via_blocked: FxHashSet::default(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn get_via_blocked(&self) -> Vec<(i32, i32)> {
+        const MAX_VIA_BLOCKED: usize = 2000;
+        let mut keys: Vec<u64> = self.via_blocked.iter().copied().collect();
+        keys.sort_unstable();
+        if keys.len() > MAX_VIA_BLOCKED {
+            let step = keys.len() as f64 / MAX_VIA_BLOCKED as f64;
+            (0..MAX_VIA_BLOCKED)
+                .map(|i| unpack_xy(keys[(i as f64 * step) as usize]))
+                .collect()
+        } else {
+            keys.into_iter().map(unpack_xy).collect()
+        }
+    }
+}
+
+impl SearchSink for DiagnosticSink {
+    #[inline]
+    fn on_push(&mut self) {
+        self.stats.cells_pushed += 1;
+    }
+    #[inline]
+    fn on_expand(&mut self) {
+        self.stats.cells_expanded += 1;
+    }
+    #[inline]
+    fn on_duplicate_skip(&mut self) {
+        self.stats.duplicate_skips += 1;
+    }
+    #[inline]
+    fn on_revisit(&mut self) {
+        self.stats.cells_revisited += 1;
+    }
+    #[inline]
+    fn on_blocked(&mut self, gx: i32, gy: i32, layer: u8) {
+        self.tracker.track(gx, gy, layer);
+    }
+    #[inline]
+    fn on_via_blocked(&mut self, gx: i32, gy: i32) {
+        self.via_blocked.insert(pack_xy(gx, gy));
     }
 }
 

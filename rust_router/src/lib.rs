@@ -27,6 +27,7 @@ mod prep_geom;
 mod ends_nbhd;
 mod lattice_route;
 mod geometry_kernels;
+mod path_cleanup;
 
 pub use obstacle_map::GridObstacleMap;
 pub use router::GridRouter;
@@ -187,5 +188,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(geometry_kernels::point_segment_distances, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::poly_keepout_cells, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::component_labels, m)?)?;
+    m.add_function(wrap_pyfunction!(path_cleanup::cleanup_grid_path, m)?)?;
+    m.add_function(wrap_pyfunction!(path_cleanup::prune_zombie_vias, m)?)?;
     Ok(())
 }

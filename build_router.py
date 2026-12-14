@@ -36,7 +36,7 @@ import urllib.error
 import urllib.request
 
 
-GITHUB_REPO = "drandyhaas/KiCadRoutingTools"
+GITHUB_REPO = os.environ.get("KRT_GITHUB_REPO", "Ssbullock/KiCadRoutingTools")
 
 
 def _make_ssl_context():

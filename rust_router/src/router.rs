@@ -1,11 +1,12 @@
 //! Grid-based A* router implementation.
 
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BinaryHeap;
 
 use crate::obstacle_map::GridObstacleMap;
-use crate::types::{GridState, OpenEntry, RouteStats, SearchSink, StatsSink, FrontierSink, DIRECTIONS, ORTHO_COST, DIAG_COST, DEFAULT_TURN_COST};
+use crate::types::{GridState, OpenEntry, RouteStats, SearchSink, StatsSink, FrontierSink, DiagnosticSink, DIRECTIONS, ORTHO_COST, DIAG_COST, DEFAULT_TURN_COST};
 
 /// Direction octant 0-7 for a unit step (soft-knobs N5: angle-proportional
 /// turn cost -- octant delta * 45 degrees is the turn angle).
@@ -399,6 +400,8 @@ pub(crate) struct GridSearch {
     /// (f - g at pop time) over all EXPANDED nodes so far. Seeded with
     /// initial_h (the sources are the initial frontier).
     pub(crate) best_h: i32,
+    /// Exact (gx, gy, layer) of the expanded node that achieved `best_h` (closest approach to target).
+    pub(crate) best_node: (i32, i32, u8),
     /// Absolute iteration ceiling for tranche extension. At or below
     /// max_iterations => the feature is disabled (the default).
     iteration_ceiling: u32,
@@ -461,6 +464,7 @@ impl GridSearch {
         // sentinels excluded inside min_valid_layer_cost).
         let min_layer_cost = router.min_valid_layer_cost();
         let mut initial_h = i32::MAX;
+        let mut best_node = (0i32, 0i32, 0u8);
 
         for (gx, gy, layer) in sources {
             let state = GridState::new(gx, gy, layer);
@@ -469,7 +473,10 @@ impl GridSearch {
             let layer_cost = router.layer_cost_or_default(layer as usize);
             let initial_g = layer_cost - min_layer_cost;
             let h = router.heuristic_to_targets(&state, &target_states, &target_hint);
-            initial_h = initial_h.min(h);
+            if h < initial_h {
+                initial_h = h;
+                best_node = (gx, gy, layer);
+            }
             open_set.push(OpenEntry {
                 f_score: initial_g.saturating_add(h),
                 g_score: initial_g,
@@ -505,6 +512,7 @@ impl GridSearch {
             opts,
             initial_h,
             best_h: initial_h,
+            best_node,
             iteration_ceiling: max_iterations, // disabled unless raised
             base_iterations: max_iterations,
             tranche_ref_h: i32::MAX,
@@ -607,6 +615,7 @@ impl GridSearch {
         let h_now = current_entry.f_score.saturating_sub(g);
         if h_now < self.best_h {
             self.best_h = h_now;
+            self.best_node = (current.gx, current.gy, current.layer);
         }
 
         // Check if reached target
@@ -767,9 +776,10 @@ impl GridSearch {
                     }
                     _ => 0, // No previous direction (source node or via)
                 };
-                // Stub and layer proximity costs
+                // Stub, layer proximity, and soft penalty zone costs
                 let proximity_cost = obstacles.get_stub_proximity_cost(ngx, ngy)
-                    + obstacles.get_layer_proximity_cost(ngx, ngy, current.layer as usize);
+                    + obstacles.get_layer_proximity_cost(ngx, ngy, current.layer as usize)
+                    + obstacles.get_soft_penalty_cost(ngx, ngy, current.layer as usize);
                 // Attraction bonus for positions aligned with tracks on other layers
                 let attraction_bonus = obstacles.get_cross_layer_attraction(
                     ngx, ngy, current.layer as usize,
@@ -886,75 +896,81 @@ impl GridSearch {
         // skipped before is_free_via is ever read -- forcing a redundant via to be
         // dropped a couple cells away beside a perfectly good via-in-pad.
         let free_here = obstacles.is_free_via(current.gx, current.gy);
-        if can_place_via && (!via_too_close || free_here)
-            && (!obstacles.is_via_blocked_rung(current.gx, current.gy, self.opts.via_rung) || free_here) {
-            // Loop-invariant over destination layers.
-            let current_layer_cost = router.layer_cost_or_default(current.layer as usize);
-            for layer in 0..obstacles.num_layers as u8 {
-                if layer == current.layer {
-                    continue;
-                }
-                if router.layer_forbidden(layer as usize) {
-                    continue; // FORBIDDEN LAYER: never end a via here
-                }
-
-                // Check if destination layer is blocked at this position
-                if obstacles.segment_blocked(current.gx, current.gy, current.gx, current.gy,
-                                             layer as usize,
-                                             self.opts.track_margin.at(layer as usize)) {
-                    sink.on_blocked(current.gx, current.gy, layer);
-                    continue;
-                }
-
-                let neighbor = GridState::new(current.gx, current.gy, layer);
-                let neighbor_key = neighbor.as_key();
-
-                let (existing_g, neighbor_closed, neighbor_idx) =
-                    self.store.g_closed_idx_at(current.gx, current.gy, layer);
-                if neighbor_closed {
-                    continue;
-                }
-
-                // Zero cost for free via positions (through-hole pads on same net).
-                // S6: is_free_via was recomputed for every destination layer;
-                // free_here is loop-invariant, reuse it.
-                let via_cost = if free_here { 0 } else { router.via_cost };
-                let proximity_cost = (obstacles.get_stub_proximity_cost(current.gx, current.gy)
-                    + obstacles.get_layer_proximity_cost(current.gx, current.gy, layer as usize))
-                    * router.via_proximity_cost;
-                // Layer transition cost: penalize switching TO expensive layers,
-                // discount switching to cheaper ones (current layer cost hoisted above).
-                let dest_layer_cost = router.layer_cost_or_default(layer as usize);
-                let layer_transition_cost = dest_layer_cost - current_layer_cost;
-                // Combined via cost can be as low as 0 when switching to a much cheaper layer
-                let combined_via_cost = (via_cost + layer_transition_cost).max(0);
-                let new_g = g + (combined_via_cost + proximity_cost).max(0);
-
-                if new_g < existing_g {
-                    if existing_g != i32::MAX {
-                        sink.on_revisit();
+        let via_blocked_here = !free_here && obstacles.is_via_blocked_rung(current.gx, current.gy, self.opts.via_rung);
+        let soft_via_pen = if free_here { Some(0) } else { obstacles.get_soft_via_penalty(current.gx, current.gy) };
+        if can_place_via && (!via_too_close || free_here) {
+            if via_blocked_here || soft_via_pen.is_none() {
+                sink.on_via_blocked(current.gx, current.gy);
+            } else {
+                let extra_via_pen = soft_via_pen.unwrap_or(0);
+                // Loop-invariant over destination layers.
+                let current_layer_cost = router.layer_cost_or_default(current.layer as usize);
+                for layer in 0..obstacles.num_layers as u8 {
+                    if layer == current.layer {
+                        continue;
                     }
-                    self.store.relax_idx(neighbor_idx, current.gx, current.gy, layer,
-                                         new_g, current_idx, current_steps);
-                    // Track via positions (only real vias, not free vias at through-holes)
-                    if self.opts.via_exclusion_radius > 0 {
-                        if free_here {
-                            self.path_vias.insert(neighbor_key, current_vias.clone());
-                        } else {
-                            let mut new_vias = current_vias.clone();
-                            new_vias.push((current.gx, current.gy));
-                            self.path_vias.insert(neighbor_key, new_vias);
+                    if router.layer_forbidden(layer as usize) {
+                        continue; // FORBIDDEN LAYER: never end a via here
+                    }
+
+                    // Check if destination layer is blocked at this position
+                    if obstacles.segment_blocked(current.gx, current.gy, current.gx, current.gy,
+                                                 layer as usize,
+                                                 self.opts.track_margin.at(layer as usize)) {
+                        sink.on_blocked(current.gx, current.gy, layer);
+                        continue;
+                    }
+
+                    let neighbor = GridState::new(current.gx, current.gy, layer);
+                    let neighbor_key = neighbor.as_key();
+
+                    let (existing_g, neighbor_closed, neighbor_idx) =
+                        self.store.g_closed_idx_at(current.gx, current.gy, layer);
+                    if neighbor_closed {
+                        continue;
+                    }
+
+                    // Zero cost for free via positions (through-hole pads on same net).
+                    // S6: is_free_via was recomputed for every destination layer;
+                    // free_here is loop-invariant, reuse it.
+                    let via_cost = if free_here { 0 } else { router.via_cost.saturating_add(extra_via_pen) };
+                    let proximity_cost = (obstacles.get_stub_proximity_cost(current.gx, current.gy)
+                        + obstacles.get_layer_proximity_cost(current.gx, current.gy, layer as usize))
+                        * router.via_proximity_cost;
+                    // Layer transition cost: penalize switching TO expensive layers,
+                    // discount switching to cheaper ones (current layer cost hoisted above).
+                    let dest_layer_cost = router.layer_cost_or_default(layer as usize);
+                    let layer_transition_cost = dest_layer_cost - current_layer_cost;
+                    // Combined via cost can be as low as 0 when switching to a much cheaper layer
+                    let combined_via_cost = (via_cost + layer_transition_cost).max(0);
+                    let new_g = g + (combined_via_cost + proximity_cost).max(0);
+
+                    if new_g < existing_g {
+                        if existing_g != i32::MAX {
+                            sink.on_revisit();
                         }
+                        self.store.relax_idx(neighbor_idx, current.gx, current.gy, layer,
+                                             new_g, current_idx, current_steps);
+                        // Track via positions (only real vias, not free vias at through-holes)
+                        if self.opts.via_exclusion_radius > 0 {
+                            if free_here {
+                                self.path_vias.insert(neighbor_key, current_vias.clone());
+                            } else {
+                                let mut new_vias = current_vias.clone();
+                                new_vias.push((current.gx, current.gy));
+                                self.path_vias.insert(neighbor_key, new_vias);
+                            }
+                        }
+                        let h = router.heuristic_to_targets(&neighbor, &self.target_states, &self.target_hint);
+                        self.open_set.push(OpenEntry {
+                            f_score: new_g.saturating_add(h), // B4: no i32 wrap on huge h
+                            g_score: new_g,
+                            state: neighbor,
+                            counter: self.counter,
+                        });
+                        self.counter += 1;
+                        sink.on_push();
                     }
-                    let h = router.heuristic_to_targets(&neighbor, &self.target_states, &self.target_hint);
-                    self.open_set.push(OpenEntry {
-                        f_score: new_g.saturating_add(h), // B4: no i32 wrap on huge h
-                        g_score: new_g,
-                        state: neighbor,
-                        counter: self.counter,
-                    });
-                    self.counter += 1;
-                    sink.on_push();
                 }
             }
         }
@@ -1195,6 +1211,123 @@ impl GridRouter {
         }
 
         (None, search.iterations, sink.tracker.get_blocked())
+    }
+
+    /// Route with structured failure & search diagnostics straight from the Rust A* frontier.
+    ///
+    /// Returns `(path, iterations, diag_dict)` where `diag_dict` contains:
+    /// - `reason`: "found" | "exhausted" | "iteration_cap"
+    /// - `closest_point`: `(gx, gy, layer)` of the node that achieved `best_h`
+    /// - `initial_h`, `best_h`, `progress_ratio`
+    /// - `cells_expanded`, `cells_pushed`, `closed_set_size`, `via_count`
+    /// - `blocked_cells`: list of `(gx, gy, layer)` frontier obstacle cells (empty on success)
+    /// - `via_blocked_cells`: list of `(gx, gy)` where via placement was blocked (empty on success)
+    #[pyo3(signature = (obstacles, sources, targets, max_iterations, collinear_vias=false, via_exclusion_radius=0, start_direction=None, end_direction=None, direction_steps=2, track_margin=TrackMarginArg::Scalar(0.0), max_iterations_ceiling=0, quantum_cells=2.0, quantum_pct=2.0, grace_tranches=0, via_rung=0))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_with_diagnostics(
+        &self,
+        py: Python<'_>,
+        obstacles: &GridObstacleMap,
+        sources: Vec<(i32, i32, u8)>,
+        targets: Vec<(i32, i32, u8)>,
+        max_iterations: u32,
+        collinear_vias: bool,
+        via_exclusion_radius: i32,
+        start_direction: Option<(i32, i32)>,
+        end_direction: Option<(f64, f64)>,
+        direction_steps: i32,
+        track_margin: TrackMarginArg,
+        max_iterations_ceiling: u32,
+        quantum_cells: f64,
+        quantum_pct: f64,
+        grace_tranches: u32,
+        via_rung: usize,
+    ) -> PyResult<(Option<Vec<(i32, i32, u8)>>, u32, Py<PyDict>)> {
+        let mut opts = SearchOptions::new(
+            collinear_vias,
+            via_exclusion_radius,
+            start_direction,
+            end_direction,
+            direction_steps,
+            track_margin,
+        );
+        opts.via_rung = via_rung;
+        let mut sink = DiagnosticSink::new();
+        let mut search = GridSearch::new(self, sources, targets, max_iterations, opts, &mut sink);
+        search.set_iteration_ceiling(max_iterations_ceiling, quantum_cells, quantum_pct, grace_tranches);
+        sink.stats.initial_h = search.initial_h;
+
+        let mut found_path: Option<Vec<(i32, i32, u8)>> = None;
+        let reason: &str;
+
+        loop {
+            match search.step(self, obstacles, &mut sink) {
+                SearchStep::Found(goal_idx, g) => {
+                    let path = search.store.reconstruct_path(goal_idx);
+                    sink.stats.path_length = path.len() as u32;
+                    sink.stats.path_cost = g;
+                    sink.stats.final_g = g;
+                    for i in 1..path.len() {
+                        if path[i].2 != path[i - 1].2 {
+                            sink.stats.via_count += 1;
+                        }
+                    }
+                    found_path = Some(path);
+                    reason = "found";
+                    break;
+                }
+                SearchStep::IterationCap => {
+                    reason = "iteration_cap";
+                    break;
+                }
+                SearchStep::Exhausted => {
+                    reason = "exhausted";
+                    break;
+                }
+                SearchStep::Progress | SearchStep::Skipped => {}
+            }
+        }
+
+        let diag = PyDict::new(py);
+        diag.set_item("reason", reason)?;
+        diag.set_item("closest_point", search.best_node)?;
+        diag.set_item("initial_h", search.initial_h)?;
+        diag.set_item("best_h", search.best_h)?;
+        let progress = if search.initial_h > 0 && search.initial_h < i32::MAX {
+            (1.0 - (search.best_h.max(0) as f64 / search.initial_h as f64)).clamp(0.0, 1.0)
+        } else if found_path.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        diag.set_item("progress_ratio", progress)?;
+        diag.set_item("iterations", search.iterations)?;
+        diag.set_item("cells_expanded", sink.stats.cells_expanded)?;
+        diag.set_item("cells_pushed", sink.stats.cells_pushed)?;
+        diag.set_item("closed_set_size", search.store.closed_len())?;
+        diag.set_item("via_count", sink.stats.via_count)?;
+        if found_path.is_some() {
+            diag.set_item("blocked_cells", Vec::<(i32, i32, u8)>::new())?;
+            diag.set_item("via_blocked_cells", Vec::<(i32, i32)>::new())?;
+        } else {
+            // Sort blocked cells nearest to closest_point first so top entries pinpoint the exact pinch!
+            let (bx, by, _) = search.best_node;
+            let mut blocked = sink.tracker.get_blocked();
+            blocked.sort_by_key(|&(gx, gy, _)| {
+                let dx = (gx - bx) as i64;
+                let dy = (gy - by) as i64;
+                dx * dx + dy * dy
+            });
+            let mut vblocked = sink.get_via_blocked();
+            vblocked.sort_by_key(|&(gx, gy)| {
+                let dx = (gx - bx) as i64;
+                let dy = (gy - by) as i64;
+                dx * dx + dy * dy
+            });
+            diag.set_item("blocked_cells", blocked)?;
+            diag.set_item("via_blocked_cells", vblocked)?;
+        }
+        Ok((found_path, search.iterations, diag.unbind()))
     }
 }
 
