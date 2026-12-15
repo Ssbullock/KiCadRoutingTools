@@ -1,5 +1,10 @@
 {
- "errors": {},
- "last_collected": "2026-12-13T21:27:18+00:00",
- "repo": "drandyhaas/KiCadRoutingTools"
+ "errors": {
+  "traffic/clones": "HTTP 403; gh: gh: Resource not accessible by integration (HTTP 403)",
+  "traffic/popular/paths": "HTTP 403; gh: gh: Resource not accessible by integration (HTTP 403)",
+  "traffic/popular/referrers": "HTTP 403; gh: gh: Resource not accessible by integration (HTTP 403)",
+  "traffic/views": "HTTP 403; gh: gh: Resource not accessible by integration (HTTP 403)"
+ },
+ "last_collected": "2026-12-15T01:48:27+00:00",
+ "repo": "Ssbullock/KiCadRoutingTools"
 }
