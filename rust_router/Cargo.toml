@@ -1,6 +1,6 @@
 [package]
 name = "grid_router"
-version = "0.27.0"
+version = "0.27.1"
 edition = "2021"
 # Versioning convention: this Rust crate's major.minor is the base for the
 # whole project. The top-level /VERSION file mirrors major.minor and bumps
@@ -16,7 +16,9 @@ crate-type = ["cdylib"]
 pyo3 = { version = "0.23", features = ["extension-module", "abi3-py39"] }
 numpy = "0.23"  # NumPy support for PyO3
 rustc-hash = "2.1"  # Fast hash for integer keys
-mimalloc = { version = "0.1", default-features = false }  # EXPERIMENT: page-returning allocator
+# Note: Do NOT use mimalloc as #[global_allocator] in this cdylib: on macOS,
+# dynamically loading mimalloc via Python dlopen and invoking it across ephemeral
+# worker threads (anyio/FastMCP thread pools) segfaults on torn-down TLS heaps.
 
 [profile.release]
 lto = true
