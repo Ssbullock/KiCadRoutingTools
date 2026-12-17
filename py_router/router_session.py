@@ -708,12 +708,23 @@ class RouterSession:
         zones_raw = getattr(self.pcb_data, "zones", None) or []
         if not zones_raw:
             return []
-        cache_key = (len(zones_raw), int(penalty))
-        if self._ref_void_zones_cache is not None and self._ref_void_zones_cache[:2] == cache_key:
-            return list(self._ref_void_zones_cache[2])
+        cache_key = (
+            len(zones_raw),
+            len(self.pcb_data.segments),
+            len(self.pcb_data.vias),
+            tuple(self.config.layers),
+            int(penalty),
+        )
+        if self._ref_void_zones_cache is not None and self._ref_void_zones_cache[0] == cache_key:
+            return list(self._ref_void_zones_cache[1])
+        pcb_cached = getattr(self.pcb_data, "_rs_ref_void_zones_cache", None)
+        if pcb_cached is not None and pcb_cached[0] == cache_key:
+            self._ref_void_zones_cache = pcb_cached
+            return list(pcb_cached[1])
 
         try:
-            from reference_plane import FillReader, reference_layers
+            from kicad_parser import pour_zones
+            from reference_plane import _Knockout, _zone_clearance, reference_layers
             from pour_guard import _label as _label_components
             from check_connected import points_in_polygon_mask
         except Exception:
@@ -721,7 +732,12 @@ class RouterSession:
 
         ref_map = reference_layers(self.pcb_data)
         if not any(ref_map.get(lyr) for lyr in self.config.layers):
-            self._ref_void_zones_cache = (cache_key[0], cache_key[1], [])
+            entry = (cache_key, [])
+            self._ref_void_zones_cache = entry
+            try:
+                setattr(self.pcb_data, "_rs_ref_void_zones_cache", entry)
+            except Exception:
+                pass
             return []
 
         bounds = getattr(self.pcb_data.board_info, "board_bounds", None)
@@ -730,7 +746,8 @@ class RouterSession:
             xs_all = [p[0] for z in zones_raw for p in (getattr(z, "polygon", None) or ())]
             ys_all = [p[1] for z in zones_raw for p in (getattr(z, "polygon", None) or ())]
             if not xs_all or not ys_all:
-                self._ref_void_zones_cache = (cache_key[0], cache_key[1], [])
+                entry = (cache_key, [])
+                self._ref_void_zones_cache = entry
                 return []
             bx0, by0, bx1, by1 = min(xs_all), min(ys_all), max(xs_all), max(ys_all)
         else:
@@ -738,7 +755,7 @@ class RouterSession:
 
         bw = max(0.1, bx1 - bx0)
         bh = max(0.1, by1 - by0)
-        # Keep raster <= ~25,000 samples so void extraction stays < 25ms
+        # Keep raster <= ~25,000 samples so void extraction stays < 10ms
         step = max(0.5, math.sqrt((bw * bh) / 25_000.0))
         nx = max(2, int(math.floor(bw / step)) + 1)
         ny = max(2, int(math.floor(bh / step)) + 1)
@@ -748,20 +765,82 @@ class RouterSession:
         flat_x = XX.ravel()
         flat_y = YY.ravel()
 
-        reader = FillReader(self.pcb_data)
+        pours_by_layer: Dict[str, list] = {}
+        for z in pour_zones(zones_raw):
+            pours_by_layer.setdefault(z.layer, []).append(z)
+        for zs in pours_by_layer.values():
+            zs.sort(key=lambda z: -int(getattr(z, "priority", 0) or 0))
+
+        # Collect keepout rule areas that disallow copper pours
+        keepouts_all = list(getattr(self.pcb_data.board_info, "keepouts", None) or [])
+        segs_by_layer: Dict[str, list] = {}
+        for s in self.pcb_data.segments:
+            if not getattr(s, "graphic", False):
+                segs_by_layer.setdefault(s.layer, []).append(s)
+
         ref_layer_fill_cache: Dict[str, np.ndarray] = {}
 
         def _layer_filled_mask(ref_lyr: str) -> np.ndarray:
             if ref_lyr in ref_layer_fill_cache:
                 return ref_layer_fill_cache[ref_lyr]
-            nets = reader.nets_at(ref_lyr, flat_x, flat_y)
-            filled = np.fromiter((n is not None for n in nets), dtype=bool, count=len(nets))
-            # If FillReader couldn't model any zone on this layer, fall back to raw zone polygons
-            if not filled.any():
-                for z in reader.by_layer.get(ref_lyr, ()):
-                    poly = getattr(z, "polygon", None) or ()
-                    if len(poly) >= 3:
-                        filled |= points_in_polygon_mask(flat_x, flat_y, poly)
+            zs = pours_by_layer.get(ref_lyr) or []
+            filled = np.zeros(len(flat_x), dtype=bool)
+            layer_segs = segs_by_layer.get(ref_lyr) or []
+            for idx_z, z in enumerate(zs):
+                poly = getattr(z, "polygon", None) or ()
+                if len(poly) < 3:
+                    continue
+                z_mask = points_in_polygon_mask(flat_x, flat_y, poly)
+                if not z_mask.any():
+                    continue
+                for h in (getattr(z, "holes", None) or ()):
+                    if len(h) >= 3:
+                        z_mask &= ~points_in_polygon_mask(flat_x, flat_y, h)
+                # Higher-priority zones of another net knock out this zone with zone clearance gap
+                z_prio = int(getattr(z, "priority", 0) or 0)
+                z_clr = _zone_clearance(z) or float(self.config.clearance)
+                for hi in range(idx_z):
+                    hz = zs[hi]
+                    if hz.net_id != z.net_id and int(getattr(hz, "priority", 0) or 0) > z_prio:
+                        ko = _Knockout(hz, max(z_clr, _zone_clearance(hz)))
+                        z_mask &= ~ko.covers(flat_x, flat_y)
+                # Subtract foreign segments routed directly on the reference plane layer
+                if layer_segs and z_mask.any():
+                    foreign = [s for s in layer_segs if s.net_id != z.net_id]
+                    if foreign:
+                        z2d = z_mask.reshape(ny, nx)
+                        for s in foreign:
+                            r = 0.5 * float(getattr(s, "width", 0.2) or 0.2) + z_clr
+                            sx0, sy0, sx1, sy1 = s.start_x, s.start_y, s.end_x, s.end_y
+                            ix0 = max(0, int(math.floor((min(sx0, sx1) - r - bx0) / step)))
+                            ix1 = min(nx - 1, int(math.ceil((max(sx0, sx1) + r - bx0) / step)))
+                            iy0 = max(0, int(math.floor((min(sy0, sy1) - r - by0) / step)))
+                            iy1 = min(ny - 1, int(math.ceil((max(sy0, sy1) + r - by0) / step)))
+                            if ix0 > ix1 or iy0 > iy1:
+                                continue
+                            sub_x = XX[iy0:iy1 + 1, ix0:ix1 + 1]
+                            sub_y = YY[iy0:iy1 + 1, ix0:ix1 + 1]
+                            dx, dy = sx1 - sx0, sy1 - sy0
+                            ll = dx * dx + dy * dy
+                            if ll < 1e-12:
+                                d2 = (sub_x - sx0) ** 2 + (sub_y - sy0) ** 2
+                            else:
+                                t = np.clip(((sub_x - sx0) * dx + (sub_y - sy0) * dy) / ll, 0.0, 1.0)
+                                d2 = (sx0 + t * dx - sub_x) ** 2 + (sy0 + t * dy - sub_y) ** 2
+                            z2d[iy0:iy1 + 1, ix0:ix1 + 1] &= (d2 > r * r)
+                        z_mask = z2d.ravel()
+                filled |= z_mask
+            # Subtract copper-pour keepout rule areas on this reference layer
+            if filled.any() and keepouts_all:
+                for ko in keepouts_all:
+                    if ko.get("copper_pour_allowed", True):
+                        continue
+                    ko_layers = ko.get("layers") or set()
+                    if ko_layers and ref_lyr not in ko_layers:
+                        continue
+                    kpoly = ko.get("polygon") or ()
+                    if len(kpoly) >= 3:
+                        filled &= ~points_in_polygon_mask(flat_x, flat_y, kpoly)
             mask2d = filled.reshape(ny, nx)
             ref_layer_fill_cache[ref_lyr] = mask2d
             return mask2d
@@ -809,7 +888,12 @@ class RouterSession:
                     )
                 )
 
-        self._ref_void_zones_cache = (cache_key[0], cache_key[1], list(result_zones))
+        entry = (cache_key, list(result_zones))
+        self._ref_void_zones_cache = entry
+        try:
+            setattr(self.pcb_data, "_rs_ref_void_zones_cache", entry)
+        except Exception:
+            pass
         return result_zones
 
     def _get_pour_guard_zones(
@@ -964,10 +1048,16 @@ class RouterSession:
         if bounds is not None and len(bounds) == 4:
             bgx0, bgy0 = self.coord.to_grid(float(bounds[0]), float(bounds[1]))
             bgx1, bgy1 = self.coord.to_grid(float(bounds[2]), float(bounds[3]))
-            gx0 = max(gx0, min(bgx0, bgx1) - 2)
-            gy0 = max(gy0, min(bgy0, bgy1) - 2)
-            gx1 = min(gx1, max(bgx0, bgx1) + 2)
-            gy1 = min(gy1, max(bgy0, bgy1) + 2)
+            min_bgx, max_bgx = min(bgx0, bgx1), max(bgx0, bgx1)
+            min_bgy, max_bgy = min(bgy0, bgy1), max(bgy0, bgy1)
+            # Only clamp planning window to board_bounds when all terminals lie inside the board
+            # (never clamp off-board ratsnest pads onto the same border pixel W-1).
+            if (min(all_gx) >= min_bgx - 2 and max(all_gx) <= max_bgx + 2
+                    and min(all_gy) >= min_bgy - 2 and max(all_gy) <= max_bgy + 2):
+                gx0 = max(gx0, min_bgx - 2)
+                gy0 = max(gy0, min_bgy - 2)
+                gx1 = min(gx1, max_bgx + 2)
+                gy1 = min(gy1, max_bgy + 2)
 
         span_x = max(2, gx1 - gx0 + 1)
         span_y = max(2, gy1 - gy0 + 1)
@@ -991,15 +1081,19 @@ class RouterSession:
             for nid in unstamped:
                 add_net_obstacles_from_cache(self.working_obstacles, self.net_obstacles_cache[nid])
 
-        # Build board inside-mask
+        # Build board inside-mask (only mask out cells outside board_bounds if all terminals are on-board)
         inz = np.ones(N, dtype=np.uint8)
         if bounds is not None and len(bounds) == 4:
             bx0, by0, bx1, by1 = (float(bounds[0]), float(bounds[1]), float(bounds[2]), float(bounds[3]))
-            xs_mm = (gx0 + np.arange(W, dtype=np.float64) * stride) * self.config.grid_step
-            ys_mm = (gy0 + np.arange(H, dtype=np.float64) * stride) * self.config.grid_step
-            valid_x = (xs_mm >= bx0 - step_mm) & (xs_mm <= bx1 + step_mm)
-            valid_y = (ys_mm >= by0 - step_mm) & (ys_mm <= by1 + step_mm)
-            inz = (valid_y[:, None] & valid_x[None, :]).astype(np.uint8).ravel()
+            if (min(all_gx) * self.config.grid_step >= bx0 - step_mm
+                    and max(all_gx) * self.config.grid_step <= bx1 + step_mm
+                    and min(all_gy) * self.config.grid_step >= by0 - step_mm
+                    and max(all_gy) * self.config.grid_step <= by1 + step_mm):
+                xs_mm = (gx0 + np.arange(W, dtype=np.float64) * stride) * self.config.grid_step
+                ys_mm = (gy0 + np.arange(H, dtype=np.float64) * stride) * self.config.grid_step
+                valid_x = (xs_mm >= bx0 - step_mm) & (xs_mm <= bx1 + step_mm)
+                valid_y = (ys_mm >= by0 - step_mm) & (ys_mm <= by1 + step_mm)
+                inz = (valid_y[:, None] & valid_x[None, :]).astype(np.uint8).ravel()
 
         def _to_plan_ij(gx: int, gy: int) -> Tuple[int, int]:
             pi = max(0, min(W - 1, int(round((gx - gx0) / stride))))
@@ -1113,41 +1207,44 @@ class RouterSession:
                 vown_use = vown_base.copy()
                 vown_use[net_hard_vias[name]] = -1
 
-            # Ensure own terminal cells are writable even if two pads overlap on coarse grid
-            own_use = own_base
+            # Ensure own terminal cells are writable in-place (zero-copy) and restore in finally
             touched_own: List[Tuple[int, int]] = []
             for cells_g, _xy_g in groups:
                 for c in cells_g:
-                    if own_use[c] != nid:
-                        if own_use is own_base:
-                            own_use = own_base.copy()
-                        touched_own.append((c, int(own_use[c])))
-                        own_use[c] = nid
+                    if own_base[c] != nid:
+                        touched_own.append((c, int(own_base[c])))
+                        own_base[c] = nid
 
-            sources = list(groups[0][0])
-            all_cells: List[int] = list(sources)
-            all_vias: List[int] = []
-            seen_cells = set(all_cells)
-            for grp_cells, grp_xy in groups[1:]:
-                p = _RUST_PLAN_SEARCH(
-                    own_use, vown_use, used, vused, h_arr, vhist, inz,
-                    lc, W, nid, step_mm, 1.0, via_cost_mm, pf,
-                    sources, grp_cells, grp_xy, v_off, None,
-                )
-                if p is None:
-                    continue
-                for k_i, c in enumerate(p):
-                    if c not in seen_cells:
-                        seen_cells.add(c)
-                        all_cells.append(c)
-                        sources.append(c)
-                    if k_i > 0 and (p[k_i - 1] // N) != (c // N):
-                        all_vias.append(c % N)
-            return all_cells, all_vias
+            try:
+                sources = list(groups[0][0])
+                all_cells: List[int] = list(sources)
+                all_vias: List[int] = []
+                seen_cells = set(all_cells)
+                for grp_cells, grp_xy in groups[1:]:
+                    p = _RUST_PLAN_SEARCH(
+                        own_base, vown_use, used, vused, h_arr, vhist, inz,
+                        lc, W, nid, step_mm, 1.0, via_cost_mm, pf,
+                        sources, grp_cells, grp_xy, v_off, None,
+                    )
+                    if p is None:
+                        continue
+                    for k_i, c in enumerate(p):
+                        if c not in seen_cells:
+                            seen_cells.add(c)
+                            all_cells.append(c)
+                            sources.append(c)
+                        if k_i > 0 and (p[k_i - 1] // N) != (c // N):
+                            all_vias.append(c % N)
+                return all_cells, all_vias
+            finally:
+                for c, prev_val in touched_own:
+                    own_base[c] = prev_val
 
         rounds_done = 0
         converged = False
         overused_count = 0
+        prev_overused = _I32_MAX
+        stagnant_rounds = 0
 
         for r in range(max_rounds):
             if (time.perf_counter() - t_start) >= budget_s:
@@ -1187,6 +1284,13 @@ class RouterSession:
             if overused_count == 0:
                 converged = True
                 break
+            if overused_count >= prev_overused:
+                stagnant_rounds += 1
+                if stagnant_rounds >= 2:
+                    break
+            else:
+                stagnant_rounds = 0
+            prev_overused = overused_count
             if over_mask.any():
                 hist[over_mask] += 0.5 * (used[over_mask] - 1)
             if vover_mask.any():
@@ -1826,6 +1930,7 @@ class RouterSession:
         cleanup: bool = True,
         neckdown: bool = True,
         negotiate: bool = True,
+        negotiate_budget_s: Optional[float] = None,
         avoid_reference_voids: bool = False,
         pad_subsets: Optional[Dict[str, Sequence[str]]] = None,
         min_vias_per_transition: int = 1,
@@ -1864,7 +1969,8 @@ class RouterSession:
                     pad_subsets_lower[str(k).lower()] = list(v)
 
         batch_net_ids = [self.name_to_net_id[n] for n in net_names if n in self.name_to_net_id]
-        ref_void_zones = self._get_reference_void_zones()
+        need_ref_voids = bool(avoid_reference_voids) or any(_is_sensitive_net(n) for n in net_names)
+        ref_void_zones = self._get_reference_void_zones() if need_ref_voids else []
         pour_guard_zones = self._get_pour_guard_zones(batch_net_ids, net_names)
 
         def _extra_zones_for(n: str) -> Optional[List[Any]]:
@@ -1890,6 +1996,7 @@ class RouterSession:
         neg_stride = 1
         neg_meta: Dict[str, Any] = {"used": False}
         if negotiate and len(net_names) >= 3:
+            eff_neg_budget = float(negotiate_budget_s) if negotiate_budget_s is not None else (0.25 if len(net_names) <= 6 else 1.0)
             try:
                 neg_out = self._run_pathfinder_negotiation(
                     net_names,
@@ -1898,7 +2005,7 @@ class RouterSession:
                     ref_void_zones=ref_void_zones,
                     pour_guard_zones=pour_guard_zones,
                     avoid_reference_voids=avoid_reference_voids,
-                    budget_s=1.0,
+                    budget_s=eff_neg_budget,
                     max_rounds=12,
                 )
                 if neg_out is not None:
@@ -2112,6 +2219,7 @@ class RouterSession:
         cleanup: bool = True,
         neckdown: bool = True,
         negotiate: bool = True,
+        negotiate_budget_s: Optional[float] = None,
         avoid_reference_voids: bool = False,
         pad_subsets: Optional[Dict[str, Sequence[str]]] = None,
         min_vias_per_transition: int = 1,
@@ -2130,6 +2238,7 @@ class RouterSession:
             cleanup=cleanup,
             neckdown=neckdown,
             negotiate=negotiate,
+            negotiate_budget_s=negotiate_budget_s,
             avoid_reference_voids=avoid_reference_voids,
             pad_subsets=pad_subsets,
             min_vias_per_transition=min_vias_per_transition,

@@ -606,9 +606,9 @@ def _unique_rows(arr: np.ndarray) -> np.ndarray:
     rel = arr - mins  # stays int32; ravel_multi_index widens internally
     dims = (rel.max(axis=0) + 1).astype(np.int64)
     total = int(np.prod(dims))
-    if total > _BITMAP_DEDUPE_MAX_CELLS:
-        # Sparse outlier (huge extent): pack rows into scalar int64 keys so
-        # np.unique sorts scalars instead of void records.
+    if total > _BITMAP_DEDUPE_MAX_CELLS or (total > 8192 and total > len(arr) * 32):
+        # Sparse outlier (huge extent relative to point count): pack rows into scalar int64 keys so
+        # np.unique sorts scalars instead of allocating/scanning a huge sparse boolean bitmap.
         a = arr.astype(np.int64)
         key = ((a[:, 0] + _PACK_OFFSET) << 21) | (a[:, 1] + _PACK_OFFSET)
         if a.shape[1] == 3:

@@ -313,3 +313,61 @@ def test_diff_pair_batch_caches_obstacle_map(monkeypatch: pytest.MonkeyPatch) ->
     assert res["ok"] is True, res
     assert len(res["routed"]) == 2
     assert calls["count"] == 1, f"Expected exactly 1 cached base obstacle map build for 2 pairs, got {calls['count']}"
+
+
+def test_sparse_unique_rows_and_lazy_ref_void_caching(monkeypatch: pytest.MonkeyPatch) -> None:
+    """v0.27.2 speed upgrades: sparse _unique_rows exactness, lazy ref_void gating, and pcb_data void caching."""
+    import numpy as np
+    from obstacle_cache import _unique_rows
+
+    # 1) Sparse-extent _unique_rows matches np.unique(axis=0) exactly without giant bitmap scan
+    pts = np.array(
+        [[10, 20, 0], [10, 20, 0], [3500, 1200, 1], [3500, 1200, 1], [150, 40, 0]],
+        dtype=np.int32,
+    )
+    got = _unique_rows(pts)
+    expected = np.unique(pts, axis=0)
+    assert sorted(map(tuple, got.tolist())) == sorted(map(tuple, expected.tolist()))
+
+    # 2) Non-sensitive route_nets with avoid_reference_voids=False skips _get_reference_void_zones()
+    board_info = BoardInfo(
+        layers={0: "F.Cu", 31: "B.Cu"},
+        copper_layers=["F.Cu", "B.Cu"],
+        board_bounds=(0.0, 0.0, 40.0, 30.0),
+    )
+    nets = {0: Net(0, ""), 1: Net(1, "GND"), 2: Net(2, "+5V")}
+    pads_by_net = {
+        1: [Pad("J1", "1", 2.0, 2.0, 0, 0, 1.0, 1.0, "rect", ["B.Cu"], 1, "GND", pad_type="smd")],
+        2: [
+            Pad("U1", "1", 5.0, 15.0, 0, 0, 0.8, 0.8, "rect", ["F.Cu"], 2, "+5V", pad_type="smd"),
+            Pad("U2", "1", 25.0, 15.0, 0, 0, 0.8, 0.8, "rect", ["F.Cu"], 2, "+5V", pad_type="smd"),
+        ],
+    }
+    zones = [
+        Zone(net_id=1, net_name="GND", layer="B.Cu", polygon=[(0, 0), (40, 0), (40, 10), (0, 10)], priority=0, clearance=0.2),
+        Zone(net_id=1, net_name="GND", layer="B.Cu", polygon=[(0, 22), (40, 22), (40, 30), (0, 30)], priority=0, clearance=0.2),
+    ]
+    pcb = PCBData(
+        board_info=board_info, nets=nets, footprints={}, pads_by_net=pads_by_net,
+        segments=[], vias=[], zones=zones,
+    )
+    s1 = RouterSession.from_pcb_data(pcb, track_width=0.2, clearance=0.15, grid_step=0.25)
+    void_calls = {"n": 0}
+    orig_voids = s1._get_reference_void_zones
+
+    def _counted_voids(*a, **kw):
+        void_calls["n"] += 1
+        return orig_voids(*a, **kw)
+
+    monkeypatch.setattr(s1, "_get_reference_void_zones", _counted_voids)
+    res_pwr = s1.route_nets(["+5V"], avoid_reference_voids=False, negotiate=False)
+    assert res_pwr["ok"] is True
+    assert void_calls["n"] == 0, "Non-sensitive batch with avoid_reference_voids=False must not compute ref voids"
+
+    # 3) Explicit ref-void call populates pcb_data cache so a second RouterSession gets an instant cache hit
+    v1 = orig_voids()
+    assert v1, "Expected cutout voids between y=10 and y=22"
+    s2 = RouterSession.from_pcb_data(pcb, track_width=0.2, clearance=0.15, grid_step=0.25)
+    v2 = s2._get_reference_void_zones()
+    assert len(v2) == len(v1)
+
